@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams, Link } from 'react-router-dom'
+import toast from 'react-hot-toast'
 import {
   ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
 } from 'recharts'
@@ -8,7 +9,13 @@ import { fmtValue, fmtNum, debounce } from '../utils'
 import { PageLoading, ErrorBox, PosChip, Disclaimer, DataCaveat } from '../components/UI'
 import RadarChart from '../components/RadarChart'
 import PlayerAvatar from '../components/PlayerAvatar'
-import { IconScale, IconChart, IconRadar, IconTrendUp } from '../components/Icons'
+import { IconScale, IconChart, IconRadar, IconTrendUp, IconAlert } from '../components/Icons'
+
+const POS_FULL = { G: 'Goalkeeper', D: 'Defender', M: 'Midfielder', F: 'Forward' }
+const normPos = (pos) => {
+  const s = String(pos || '').toUpperCase()
+  return s === 'GK' ? 'G' : s
+}
 
 function parseIdsParam(ids) {
   if (!ids) return []
@@ -49,6 +56,14 @@ export default function Compare() {
         Promise.all(parsed.map(id => getProjection(id).catch(() => null))),
       ])
         .then(([cmp, projs]) => {
+          const cmpPos = (cmp.players ?? []).map(p => normPos(p.position)).filter(Boolean)
+          if (cmpPos.includes('G') && cmpPos.some(pos => pos !== 'G')) {
+            setCompare(null)
+            setRadar(null)
+            setProjections([])
+            setError('Goalkeepers cannot be compared with outfield players because they use a separate statistical regime.')
+            return
+          }
           setCompare(cmp)
           setRadar(cmp.radar ?? null)
           setProjections(projs)
@@ -83,9 +98,33 @@ export default function Compare() {
     fn(search)
   }, [search])
 
+  function posOf(pid) {
+    if (compare?.players) {
+      const cp = compare.players.find(x => (x.id ?? x.player_id) === pid)
+      if (cp?.position) return normPos(cp.position)
+    }
+    const p = allPlayers.find(x => (x.player_id ?? x.id) === pid)
+    return p?.position ? normPos(p.position) : ''
+  }
+
+  const selectedPositions = selected.map(posOf).filter(Boolean)
+  const hasGk = selectedPositions.includes('G')
+  const hasOutfield = selectedPositions.some(pos => pos !== 'G')
+  const hasMixedGkOutfield = hasGk && hasOutfield
+
+  function isBlockedCandidate(p) {
+    const pPos = normPos(p.position)
+    if (!pPos || !selectedPositions.length) return false
+    return (hasGk && pPos !== 'G') || (hasOutfield && pPos === 'G')
+  }
+
   function addPlayer(p) {
     const pid = p.player_id ?? p.id
     if (selected.includes(pid) || selected.length >= 4) return
+    if (isBlockedCandidate(p)) {
+      toast.error('Goalkeepers cannot be compared with outfield players — they use a separate statistical regime.')
+      return
+    }
     setSelected(v => [...v, pid])
     setSearch('')
     setSuggestions([])
@@ -96,10 +135,15 @@ export default function Compare() {
     setCompare(null)
     setRadar(null)
     setProjections([])
+    setError(null)
   }
 
   async function runCompare() {
     if (selected.length < 2) return
+    if (hasMixedGkOutfield) {
+      setError('Goalkeepers cannot be compared with outfield players because they use completely different performance metrics (Save %, Goals Prevented vs. xG, Assists, Tackles). Please select either all goalkeepers or all outfield players.')
+      return
+    }
     setLoading(true)
     setError(null)
     try {
@@ -107,6 +151,14 @@ export default function Compare() {
         getCompare(selected),
         Promise.all(selected.map(id => getProjection(id).catch(() => null))),
       ])
+      const cmpPos = (cmp.players ?? []).map(p => normPos(p.position)).filter(Boolean)
+      if (cmpPos.includes('G') && cmpPos.some(pos => pos !== 'G')) {
+        setCompare(null)
+        setRadar(null)
+        setProjections([])
+        setError('Goalkeepers cannot be compared with outfield players because they use a separate statistical regime.')
+        return
+      }
       setCompare(cmp)
       setRadar(cmp.radar ?? null)
       setProjections(projs)
@@ -189,28 +241,36 @@ export default function Compare() {
                   background: 'var(--c-card2)', border: '1px solid var(--c-border2)',
                   borderRadius: 8, marginTop: 4, boxShadow: 'var(--shadow-pop)',
                 }}>
-                  {suggestions.filter(s => !selected.includes(s.player_id)).map(p => (
-                    <button
-                      key={p.player_id}
-                      onClick={() => addPlayer(p)}
-                      id={`compare-suggest-${p.player_id}`}
-                      style={{
-                        width: '100%', padding: '10px 14px', textAlign: 'left',
-                        display: 'flex', alignItems: 'center', gap: 10,
-                        color: 'var(--c-text)', fontSize: '0.9rem',
-                        borderBottom: '1px solid var(--c-border)',
-                      }}
-                      className="btn-ghost"
-                      onMouseEnter={e => e.currentTarget.style.background = 'rgba(59,130,246,0.08)'}
-                      onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                    >
-                      <PosChip pos={p.position} />
-                      <span style={{ fontWeight: 600 }}>{p.player_name}</span>
-                      <span className="text-muted" style={{ fontSize: '0.8rem', marginLeft: 'auto' }}>
-                        {fmtValue(p.estimated_value)}
-                      </span>
-                    </button>
-                  ))}
+                  {suggestions.filter(s => !selected.includes(s.player_id)).map(p => {
+                    const blocked = isBlockedCandidate(p)
+                    return (
+                      <button
+                        key={p.player_id}
+                        onClick={() => addPlayer(p)}
+                        id={`compare-suggest-${p.player_id}`}
+                        title={blocked ? 'Goalkeepers cannot be compared with outfield players' : undefined}
+                        style={{
+                          width: '100%', padding: '10px 14px', textAlign: 'left',
+                          display: 'flex', alignItems: 'center', gap: 10,
+                          color: blocked ? 'var(--c-subtle)' : 'var(--c-text)', fontSize: '0.9rem',
+                          borderBottom: '1px solid var(--c-border)',
+                          opacity: blocked ? 0.55 : 1,
+                          cursor: blocked ? 'not-allowed' : 'pointer',
+                        }}
+                        className="btn-ghost"
+                        onMouseEnter={e => { if (!blocked) e.currentTarget.style.background = 'rgba(59,130,246,0.08)' }}
+                        onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
+                      >
+                        <PosChip pos={p.position} />
+                        <span style={{ fontWeight: 600 }}>{p.player_name}</span>
+                        <span className="text-muted" style={{ fontSize: '0.78rem', marginLeft: 'auto' }}>
+                          {blocked
+                            ? (hasGk ? 'Outfield (GK only)' : 'GK (Outfield only)')
+                            : fmtValue(p.estimated_value)}
+                        </span>
+                      </button>
+                    )
+                  })}
                 </div>
               )}
               {searched && search.trim().length >= 2 && suggestions.filter(s => !selected.includes(s.player_id)).length === 0 && (
@@ -221,22 +281,27 @@ export default function Compare() {
             </div>
           )}
 
-          <div className="mt-16 flex gap-12">
+          <div className="mt-16 flex gap-12 items-center wrap">
             <button
               id="compare-run-btn"
               className="btn btn-primary"
               onClick={runCompare}
-              disabled={selected.length < 2 || loading}
+              disabled={selected.length < 2 || loading || hasMixedGkOutfield}
             >
               <IconScale size={16} /> {loading ? 'Comparing…' : 'Compare'}
             </button>
             <button
               className="btn btn-ghost"
-              onClick={() => { setSelected([]); setCompare(null); setRadar(null); setProjections([]) }}
+              onClick={() => { setSelected([]); setCompare(null); setRadar(null); setProjections([]); setError(null) }}
               disabled={!selected.length}
             >
               Clear all
             </button>
+            {hasMixedGkOutfield && (
+              <span className="text-red" style={{ fontSize: '0.82rem', fontWeight: 600 }}>
+                Cannot mix Goalkeepers with Outfield players.
+              </span>
+            )}
           </div>
         </div>
 
@@ -245,6 +310,22 @@ export default function Compare() {
 
         {compare && !loading && (
           <div className="animate-slide">
+            {/* Cross-position outfield notice */}
+            {(() => {
+              const cmpPos = [...new Set((compare.players ?? []).map(p => normPos(p.position)).filter(Boolean))]
+              if (cmpPos.length <= 1 || cmpPos.includes('G')) return null
+              const labels = cmpPos.map(c => POS_FULL[c] || c).join(' vs. ')
+              return (
+                <div className="alert alert-warn mb-20 flex items-start gap-10" style={{ padding: '12px 16px', fontSize: '0.85rem' }}>
+                  <IconAlert size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>
+                    <strong>Cross-Position Comparison ({labels}):</strong> Raw per-90 stats reflect different tactical roles.
+                    Use the <strong>Radar Chart</strong> (position-normalized percentiles) and <strong>3Y Forecast</strong> (Role Index &amp; Fair Value trajectory) to compare relative quality and transfer ROI fairly across positions.
+                  </div>
+                </div>
+              )
+            })()}
+
             {/* Tabs */}
             <div className="tabs">
               {[
