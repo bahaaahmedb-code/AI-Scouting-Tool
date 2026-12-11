@@ -376,7 +376,8 @@ tbody tr:hover { background: rgba(200,245,66,0.045); }
 .val-medium { font-family: var(--font-head); font-size: 1.6rem; font-weight: 700; }
 
 /* ─── Tab bar ────────────────────────────────────────────────────────────────── */
-.tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--c-border); margin-bottom: 28px; overflow-x: auto; }
+.tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--c-border); margin-bottom: 28px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
 .tab {
   padding: 12px 20px; font-size: 0.88rem; font-weight: 600; color: var(--c-muted);
   border-bottom: 2px solid transparent; transition: all var(--tr); cursor: pointer;

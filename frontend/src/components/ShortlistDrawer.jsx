@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import { useShortlist } from '../shortlist'
+import { getPlayer, getProjection } from '../api'
 import { fmtValue } from '../utils'
 import { PosChip } from './UI'
 import { IconScale, IconClipboard } from './Icons'
@@ -59,6 +60,7 @@ export default function ShortlistDrawer({ open, onClose }) {
   const { items, remove, clear } = useShortlist()
   const navigate = useNavigate()
   const [selectedPos, setSelectedPos] = useState('')
+  const [exporting, setExporting] = useState(false)
 
   if (!open) return null
 
@@ -77,24 +79,90 @@ export default function ShortlistDrawer({ open, onClose }) {
   const comparableGroups = groupsByPos.filter(g => g.players.length >= 2)
   const activeGroup = comparableGroups.find(g => g.pos === selectedPos) ?? comparableGroups[0] ?? null
 
-  function handleExportCsv() {
-    if (!items.length) return
-    const header = 'Player,Club,Position,Age,Model Estimate (EUR),Listed Value (EUR),Value Gap (EUR)'
-    const rows = items.map(p => {
-      const est = Math.round(p.estimated_value_eur || 0)
-      const mkt = Math.round(p.listed_value_eur || 0)
-      return `"${p.name}","${p.club}",${p.position === 'G' ? 'GK' : p.position},${p.age ?? ''},${est},${mkt},${est - mkt}`
-    })
-    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = 'moneyball_transfer_shortlist.csv'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-    toast.success('Exported transfer shortlist CSV')
+  async function handleExportCsv() {
+    if (!items.length || exporting) return
+    setExporting(true)
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const fmtM = (eur) => (eur != null && Number.isFinite(Number(eur)) ? (Number(eur) / 1e6).toFixed(2) : '')
+    const fmt1 = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v).toFixed(1) : '')
+    const fmt2 = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v).toFixed(2) : '')
+    try {
+      const enriched = await Promise.all(
+        items.map(async (p) => {
+          const [prof, proj] = await Promise.all([
+            getPlayer(p.id).catch(() => null),
+            getProjection(p.id).catch(() => null),
+          ])
+          return { p, prof, proj }
+        })
+      )
+      const header = [
+        'Player', 'Club', 'Position', 'Sub-Role', 'Age', 'Minutes',
+        'Model Estimate (€M)', 'Listed Value (€M)', 'Value Gap (€M)', 'Value Gap (%)', 'Valuation Verdict',
+        'Goals', 'Assists', 'xG /90', 'xA /90', 'Key Passes /90', 'Dribbles /90', 'Tackles Won /90', 'Pass Accuracy (%)',
+        'Career Phase', 'Current Role Index', '2028-29 Role Index', '3Y Role Delta',
+        '2028-29 Resale (€M)', '3Y Value Retention (%)', 'Recommended Contract',
+      ].join(',')
+
+      const rows = enriched.map(({ p, prof, proj }) => {
+        const est = Number(prof?.estimated_value_eur ?? p.estimated_value_eur ?? 0)
+        const mkt = Number(prof?.listed_value_eur ?? p.listed_value_eur ?? 0)
+        const gap = est - mkt
+        const gapPct = mkt > 0 ? (gap / mkt) * 100 : null
+        const verdict = gapPct == null ? '' : (gapPct >= 10 ? 'Undervalued' : gapPct <= -10 ? 'Overvalued' : 'Fair Value')
+        const st = prof?.stats || {}
+        const curR = proj?.current_role_index
+        const y3 = proj?.future?.[2]
+        const endR = y3?.role_index
+        const dR = curR != null && endR != null ? endR - curR : null
+        const endV = y3?.estimated_value_eur
+        const retPct = proj?.contract?.val_retention_3y_pct ?? (est > 0 && endV != null ? ((endV / est - 1) * 100) : null)
+        return [
+          esc(prof?.name ?? p.name),
+          esc(prof?.club ?? p.club),
+          esc((prof?.position ?? p.position) === 'G' ? 'GK' : (prof?.position ?? p.position)),
+          esc(proj?.subrole ?? ''),
+          prof?.age ?? p.age ?? '',
+          prof?.minutes ?? '',
+          fmtM(est),
+          fmtM(mkt),
+          fmtM(gap),
+          fmt1(gapPct),
+          esc(verdict),
+          prof?.goals ?? st.goals ?? '',
+          prof?.assists ?? st.assists ?? '',
+          fmt2(st.xg_p90),
+          fmt2(st.xa_p90),
+          fmt2(st.key_passes_p90),
+          fmt2(st.dribbles_p90),
+          fmt2(st.tackles_won_p90),
+          fmt1(st.pass_accuracy),
+          esc(proj?.trajectory_label ?? ''),
+          fmt1(curR),
+          fmt1(endR),
+          fmt1(dR),
+          fmtM(endV),
+          fmt1(retPct),
+          esc(proj?.contract?.recommended_years ?? ''),
+        ].join(',')
+      })
+
+      // Prefix UTF-8 BOM (\uFEFF) so Microsoft Excel renders accented player names cleanly
+      const blob = new Blob(['\uFEFF' + [header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'moneyball_transfer_shortlist.csv'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+      toast.success('Exported full scouting shortlist CSV')
+    } catch {
+      toast.error('Failed to export shortlist CSV')
+    } finally {
+      setExporting(false)
+    }
   }
 
   function handleComparePosition(group = activeGroup) {

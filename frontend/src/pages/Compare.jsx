@@ -9,7 +9,7 @@ import { fmtValue, fmtNum, debounce } from '../utils'
 import { PageLoading, ErrorBox, PosChip, Disclaimer, DataCaveat } from '../components/UI'
 import RadarChart from '../components/RadarChart'
 import PlayerAvatar from '../components/PlayerAvatar'
-import { IconScale, IconChart, IconRadar, IconTrendUp, IconAlert } from '../components/Icons'
+import { IconScale, IconChart, IconRadar, IconTrendUp, IconAlert, IconDownload } from '../components/Icons'
 
 const POS_FULL = { G: 'Goalkeeper', D: 'Defender', M: 'Midfielder', F: 'Forward' }
 const normPos = (pos) => {
@@ -179,6 +179,83 @@ export default function Compare() {
     return p?.player_name ?? p?.name ?? `#${pid}`
   }
 
+  function handleExportCompareCsv() {
+    if (!compare?.players?.length) return
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const fmtM = (eur) => (eur != null && Number.isFinite(Number(eur)) ? (Number(eur) / 1e6).toFixed(2) : '')
+    const fmt1 = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v).toFixed(1) : '')
+
+    const players = compare.players
+    const statLabels = compare.stat_labels ?? {}
+    const statKeys = Object.keys(statLabels)
+    const radarAxes = radar?.axes ?? []
+    const radarPlayers = radar?.players ?? []
+
+    const headers = [
+      'Player', 'Club', 'Position', 'Sub-Role', 'Age', 'Minutes',
+      'Model Estimate (€M)', 'Listed Value (€M)', 'Value Gap (€M)', 'Value Gap (%)', 'Valuation Verdict',
+      ...statKeys.map(k => statLabels[k]),
+      ...radarAxes.map(ax => `Radar: ${ax} (%)`),
+      'Career Phase', 'Current Role Index', '2026-27 Role Index', '2027-28 Role Index', '2028-29 Role Index', '3Y Role Delta',
+      '2028-29 Resale (€M)', '3Y Value Retention (%)', 'Recommended Contract', 'Top SHAP Drivers',
+    ]
+
+    const rows = players.map((p, i) => {
+      const proj = projections[i] || null
+      const rp = radarPlayers[i] || null
+      const est = Number(p.estimated_value_eur ?? p.estimated_value ?? 0)
+      const mkt = Number(p.listed_value_eur ?? 0)
+      const gap = est - mkt
+      const gapPct = mkt > 0 ? (gap / mkt) * 100 : null
+      const verdict = gapPct == null ? '' : (gapPct >= 10 ? 'Undervalued' : gapPct <= -10 ? 'Overvalued' : 'Fair Value')
+      const curR = proj?.current_role_index
+      const y1 = proj?.future?.[0]
+      const y2 = proj?.future?.[1]
+      const y3 = proj?.future?.[2]
+      const dR = curR != null && y3?.role_index != null ? y3.role_index - curR : null
+      const endV = y3?.estimated_value_eur
+      const retPct = proj?.contract?.val_retention_3y_pct ?? (est > 0 && endV != null ? ((endV / est - 1) * 100) : null)
+      const drivers = (p.top_drivers ?? []).map(d => `${d.label || d.feature} (${d.pct >= 0 ? '+' : ''}${Number(d.pct ?? 0).toFixed(0)}%)`).join('; ')
+
+      return [
+        esc(p.name ?? p.player_name),
+        esc(p.club),
+        esc(normPos(p.position) === 'G' ? 'GK' : normPos(p.position)),
+        esc(proj?.subrole ?? ''),
+        p.age ?? '',
+        p.minutes ?? '',
+        fmtM(est),
+        fmtM(mkt),
+        fmtM(gap),
+        fmt1(gapPct),
+        esc(verdict),
+        ...statKeys.map(k => (p.stats?.[k] != null ? Number(p.stats[k]).toFixed(2) : '')),
+        ...radarAxes.map((_, ai) => (rp?.percentiles?.[ai] != null ? Number(rp.percentiles[ai]).toFixed(1) : '')),
+        esc(proj?.trajectory_label ?? ''),
+        fmt1(curR),
+        fmt1(y1?.role_index),
+        fmt1(y2?.role_index),
+        fmt1(y3?.role_index),
+        fmt1(dR),
+        fmtM(endV),
+        fmt1(retPct),
+        esc(proj?.contract?.recommended_years ?? ''),
+        esc(drivers),
+      ].join(',')
+    })
+
+    const blob = new Blob(['\uFEFF' + [headers.map(esc).join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'moneyball_player_comparison.csv'
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+    toast.success('Exported full player comparison CSV')
+  }
+
   const COLORS = ['#c8f542', '#5eead4', '#fbbf24', '#a78bfa']
 
   return (
@@ -326,22 +403,32 @@ export default function Compare() {
               )
             })()}
 
-            {/* Tabs */}
-            <div className="tabs">
-              {[
-                { id: 'table', label: 'Stats Table', Icon: IconChart },
-                { id: 'radar', label: 'Radar Chart', Icon: IconRadar },
-                { id: 'forecast', label: '3Y Forecast', Icon: IconTrendUp },
-              ].map(t => (
-                <button
-                  key={t.id}
-                  className={`tab${activeTab === t.id ? ' active' : ''}`}
-                  onClick={() => setActiveTab(t.id)}
-                  id={`compare-tab-${t.id}`}
-                >
-                  <span className="flex items-center gap-6"><t.Icon size={15} /> {t.label}</span>
-                </button>
-              ))}
+            {/* Tabs + Export CSV */}
+            <div className="flex justify-between items-center wrap gap-12 mb-16">
+              <div className="tabs" style={{ marginBottom: 0 }}>
+                {[
+                  { id: 'table', label: 'Stats Table', Icon: IconChart },
+                  { id: 'radar', label: 'Radar Chart', Icon: IconRadar },
+                  { id: 'forecast', label: '3Y Forecast', Icon: IconTrendUp },
+                ].map(t => (
+                  <button
+                    key={t.id}
+                    className={`tab${activeTab === t.id ? ' active' : ''}`}
+                    onClick={() => setActiveTab(t.id)}
+                    id={`compare-tab-${t.id}`}
+                  >
+                    <span className="flex items-center gap-6"><t.Icon size={15} /> {t.label}</span>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={handleExportCompareCsv}
+                title="Download full stats, radar percentiles, 3-year forecast & contract recommendations as CSV"
+              >
+                <IconDownload size={14} /> Export Comparison CSV
+              </button>
             </div>
 
             {/* Table view */}
